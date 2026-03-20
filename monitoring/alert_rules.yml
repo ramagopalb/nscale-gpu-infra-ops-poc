@@ -1,0 +1,111 @@
+groups:
+  - name: gpu_infrastructure
+    interval: 30s
+    rules:
+      - alert: GPUHighTemperature
+        expr: DCGM_FI_DEV_GPU_TEMP > 85
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "GPU overheating on {{ $labels.instance }} GPU {{ $labels.gpu }}"
+          description: "GPU temperature is {{ $value }}°C (threshold: 85°C)"
+          runbook: "https://wiki.nscale.internal/runbooks/gpu-thermal"
+
+      - alert: GPUMemoryPressure
+        expr: (DCGM_FI_DEV_FB_USED / DCGM_FI_DEV_FB_FREE) * 100 > 90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU memory pressure on {{ $labels.instance }} GPU {{ $labels.gpu }}"
+          description: "GPU memory usage is {{ $value | humanize }}%"
+
+      - alert: GPUUtilisationStalled
+        expr: DCGM_FI_DEV_GPU_UTIL == 0 and DCGM_FI_DEV_FB_USED > 1000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "GPU stall detected: {{ $labels.instance }} GPU {{ $labels.gpu }} has memory allocated but 0% utilisation"
+          description: "Possible hung job. Memory in use but GPU idle for 10+ minutes."
+          runbook: "https://wiki.nscale.internal/runbooks/gpu-stall"
+
+      - alert: NCCLBandwidthDegraded
+        expr: nccl_bus_bandwidth_gbps < 50
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "NCCL bandwidth degraded on {{ $labels.instance }}"
+          description: "NCCL bus bandwidth is {{ $value }} GB/s (expected >50 GB/s for A100)"
+
+      - alert: NVIDIADriverNotLoaded
+        expr: up{job="dcgm-exporter"} == 0
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "DCGM exporter down on {{ $labels.instance }} — possible driver failure"
+          runbook: "https://wiki.nscale.internal/runbooks/nvidia-driver"
+
+  - name: node_infrastructure
+    interval: 30s
+    rules:
+      - alert: HighCPUUsage
+        expr: 100 - (avg by(instance) (rate(node_cpu_seconds_total{mode="idle"}[5m])) * 100) > 90
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "High CPU on {{ $labels.instance }}"
+          description: "CPU usage {{ $value | humanize }}%"
+
+      - alert: DiskSpaceCritical
+        expr: (node_filesystem_avail_bytes / node_filesystem_size_bytes) * 100 < 10
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Disk critical on {{ $labels.instance }}:{{ $labels.mountpoint }}"
+          description: "Only {{ $value | humanize }}% disk space remaining"
+          runbook: "https://wiki.nscale.internal/runbooks/disk-space"
+
+      - alert: HighMemoryUsage
+        expr: (1 - node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes) * 100 > 92
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Memory critical on {{ $labels.instance }}"
+          description: "Memory usage {{ $value | humanize }}% — OOM risk"
+
+      - alert: NodeDown
+        expr: up{job="node"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Node {{ $labels.instance }} unreachable"
+          runbook: "https://wiki.nscale.internal/runbooks/node-down"
+
+  - name: kubernetes
+    interval: 30s
+    rules:
+      - alert: GPUPodCrashLooping
+        expr: |
+          rate(kube_pod_container_status_restarts_total{namespace="gpu-compute"}[15m]) * 60 > 1
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "GPU pod crash-looping: {{ $labels.namespace }}/{{ $labels.pod }}"
+          runbook: "https://wiki.nscale.internal/runbooks/pod-crash-loop"
+
+      - alert: GPUNodeNotReady
+        expr: kube_node_status_condition{condition="Ready", status="false"} == 1
+        for: 3m
+        labels:
+          severity: critical
+        annotations:
+          summary: "GPU node {{ $labels.node }} NotReady"

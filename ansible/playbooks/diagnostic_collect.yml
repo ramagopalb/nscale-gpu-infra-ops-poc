@@ -1,0 +1,105 @@
+---
+# Automated diagnostic collection playbook for incident triage
+# Run this during or after an incident to capture node state
+- name: Collect Infrastructure Diagnostics
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars:
+    diag_dir: "/tmp/nscale-diagnostics-{{ ansible_date_time.epoch }}"
+    lookback_minutes: 60
+
+  tasks:
+    - name: Create diagnostics directory
+      file:
+        path: "{{ diag_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Collect system information
+      block:
+        - name: System overview
+          shell: "{{ item.cmd }} > {{ diag_dir }}/{{ item.file }} 2>&1 || true"
+          loop:
+            - { cmd: "uname -a",                              file: "uname.txt" }
+            - { cmd: "uptime",                                file: "uptime.txt" }
+            - { cmd: "free -h",                               file: "memory.txt" }
+            - { cmd: "df -h",                                 file: "disk.txt" }
+            - { cmd: "ps aux --sort=-%cpu | head -30",        file: "top_processes.txt" }
+            - { cmd: "ss -tunlp",                             file: "network_sockets.txt" }
+            - { cmd: "ip addr show",                          file: "ip_addresses.txt" }
+            - { cmd: "ip route show",                         file: "routing_table.txt" }
+            - { cmd: "dmesg --since '-60min'",                file: "dmesg.txt" }
+            - { cmd: "journalctl --since '-60min' -p err",    file: "systemd_errors.txt" }
+            - { cmd: "lsmod | grep nvidia",                   file: "nvidia_modules.txt" }
+          changed_when: false
+
+    - name: Collect GPU diagnostics
+      block:
+        - name: Full nvidia-smi output
+          command: nvidia-smi
+          register: nvidiasmi
+          changed_when: false
+          ignore_errors: true
+
+        - name: Save nvidia-smi output
+          copy:
+            content: "{{ nvidiasmi.stdout }}\n\nSTDERR:\n{{ nvidiasmi.stderr }}"
+            dest: "{{ diag_dir }}/nvidia-smi.txt"
+
+        - name: GPU process list
+          command: nvidia-smi --query-compute-apps=pid,used_memory,name --format=csv
+          register: gpu_procs
+          changed_when: false
+          ignore_errors: true
+
+        - name: Save GPU process list
+          copy:
+            content: "{{ gpu_procs.stdout }}"
+            dest: "{{ diag_dir }}/gpu_processes.txt"
+
+        - name: DCGM diagnostic (if available)
+          command: dcgmi diag -r 1
+          register: dcgmi
+          changed_when: false
+          ignore_errors: true
+
+        - name: Save DCGM output
+          copy:
+            content: "{{ dcgmi.stdout | default('DCGM not available') }}"
+            dest: "{{ diag_dir }}/dcgm_diag.txt"
+
+    - name: Collect Kubernetes node diagnostics
+      block:
+        - name: kubelet status
+          command: systemctl status kubelet
+          register: kubelet_status
+          changed_when: false
+          ignore_errors: true
+
+        - name: Save kubelet status
+          copy:
+            content: "{{ kubelet_status.stdout }}"
+            dest: "{{ diag_dir }}/kubelet_status.txt"
+
+        - name: kubelet logs (last 200 lines)
+          command: journalctl -u kubelet --since "-60min" -n 200
+          register: kubelet_logs
+          changed_when: false
+          ignore_errors: true
+
+        - name: Save kubelet logs
+          copy:
+            content: "{{ kubelet_logs.stdout }}"
+            dest: "{{ diag_dir }}/kubelet_logs.txt"
+
+    - name: Create diagnostics archive
+      archive:
+        path: "{{ diag_dir }}"
+        dest: "/tmp/nscale-diagnostics-{{ inventory_hostname }}-{{ ansible_date_time.epoch }}.tar.gz"
+        format: gz
+
+    - name: Display archive location
+      debug:
+        msg: "Diagnostics archived at: /tmp/nscale-diagnostics-{{ inventory_hostname }}-{{ ansible_date_time.epoch }}.tar.gz"

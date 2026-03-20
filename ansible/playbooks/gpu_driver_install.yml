@@ -1,0 +1,124 @@
+---
+# GPU Driver Installation and Validation Playbook
+# Installs NVIDIA drivers, CUDA, and validates GPU availability
+- name: NVIDIA GPU Driver Installation
+  hosts: gpu_nodes
+  become: true
+  gather_facts: true
+
+  vars:
+    nvidia_driver_version: "525.105.17"
+    cuda_version: "12.1"
+    nvidia_apt_keyring_path: /usr/share/keyrings/cuda-archive-keyring.gpg
+
+  tasks:
+    - name: Remove nouveau driver (open-source GPU driver that conflicts with NVIDIA)
+      block:
+        - name: Blacklist nouveau
+          copy:
+            dest: /etc/modprobe.d/blacklist-nouveau.conf
+            content: |
+              blacklist nouveau
+              options nouveau modeset=0
+          notify: Update initramfs
+
+        - name: Remove nouveau kernel module if loaded
+          modprobe:
+            name: nouveau
+            state: absent
+          ignore_errors: true
+
+    - name: Install prerequisites
+      apt:
+        name:
+          - linux-headers-{{ ansible_kernel }}
+          - build-essential
+          - dkms
+          - curl
+          - wget
+        state: present
+        update_cache: yes
+
+    - name: Add NVIDIA CUDA repository keyring
+      get_url:
+        url: "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/cuda-keyring_1.1-1_all.deb"
+        dest: /tmp/cuda-keyring.deb
+        mode: '0644'
+
+    - name: Install CUDA keyring package
+      apt:
+        deb: /tmp/cuda-keyring.deb
+
+    - name: Update apt cache after adding CUDA repo
+      apt:
+        update_cache: yes
+
+    - name: Install NVIDIA driver
+      apt:
+        name: "nvidia-driver-{{ nvidia_driver_version.split('.')[0] }}"
+        state: present
+      notify: Load NVIDIA modules
+
+    - name: Install CUDA runtime
+      apt:
+        name: "cuda-runtime-{{ cuda_version | replace('.', '-') }}"
+        state: present
+
+    - name: Install NVIDIA management tools
+      apt:
+        name:
+          - nvidia-smi
+          - nvtop
+        state: present
+
+    - name: Configure GPU persistence mode (reduces init latency)
+      command: nvidia-smi -pm 1
+      changed_when: false
+      ignore_errors: true  # Will fail if no GPU present in CI
+
+    - name: Validate GPU detection
+      command: nvidia-smi --query-gpu=name,driver_version --format=csv,noheader
+      register: gpu_check
+      changed_when: false
+      failed_when: gpu_check.rc != 0
+      ignore_errors: true
+
+    - name: Display detected GPUs
+      debug:
+        msg: "Detected GPUs: {{ gpu_check.stdout_lines }}"
+      when: gpu_check.rc == 0
+
+    - name: Install NCCL (GPU communication library)
+      apt:
+        name: libnccl2
+        state: present
+      ignore_errors: true  # May not be in base repo
+
+    - name: Install DCGM exporter for Prometheus (GPU metrics)
+      block:
+        - name: Add NVIDIA DCGM repository
+          get_url:
+            url: "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2204/x86_64/datacenter-gpu-manager_3.2.5-1_amd64.deb"
+            dest: /tmp/dcgm.deb
+
+        - name: Install DCGM
+          apt:
+            deb: /tmp/dcgm.deb
+          ignore_errors: true
+
+        - name: Enable DCGM service
+          service:
+            name: nvidia-dcgm
+            state: started
+            enabled: yes
+          ignore_errors: true
+
+  handlers:
+    - name: Update initramfs
+      command: update-initramfs -u
+
+    - name: Load NVIDIA modules
+      modprobe:
+        name: nvidia
+        state: present
+      ignore_errors: true
